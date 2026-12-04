@@ -1,0 +1,24 @@
+# Publicar solo RobotExpressive (CC0); los modelos del juego quedan en local.
+assets/chars/*
+!assets/chars/placeholder/
+assets/chars/placeholder/*
+!assets/chars/placeholder/RobotExpressive.glb
+
+# Registro completo de modelos instalado en esta máquina.
+data/characters.local.json
+
+# Temporales del navegador / sistema
+Thumbs.db
+desktop.ini
+.DS_Store
+*.log
+*.tmp
+
+# Python (herramientas de extracción)
+__pycache__/
+*.pyc
+
+# Editores
+.vscode/
+.idea/
+*.swp

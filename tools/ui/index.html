@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Estudio 3D · herramientas</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#10151d;color:#e9eef7}body{max-width:980px;margin:36px auto;padding:0 20px}h1{margin-bottom:4px}p{color:#abb9cc;line-height:1.6}section{background:#192230;padding:24px;border:1px solid #304056;border-radius:16px;margin:20px 0}label{display:block;margin:12px 0}input:not([type=checkbox]),select,textarea{display:block;box-sizing:border-box;width:100%;background:#111a26;color:inherit;border:1px solid #425674;padding:10px;border-radius:7px;margin:6px 0}button,.button{background:#65ddd0;color:#092527;border:0;border-radius:8px;padding:11px 16px;font-weight:700;cursor:pointer;display:inline-block;margin:4px}button:disabled{opacity:.5;cursor:wait}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d121a;padding:16px;max-height:360px;overflow:auto}#clips{max-height:310px;overflow:auto}#clips label{border-bottom:1px solid #304056;padding:6px;overflow-wrap:anywhere;font-size:14px}.row{display:flex;gap:16px}.row>*{flex:1}#status{position:sticky;bottom:8px;background:#233449;padding:14px;border-radius:8px}small{color:#abb9cc}@media(max-width:650px){.row{display:block}}
+</style></head><body>
+<h1>Estudio 3D · herramientas</h1><p>Prepara personajes sin escribir comandos. Todo se procesa en tu ordenador; los originales no se modifican.</p>
+<section><h2>1. Modelo + animaciones → un GLB</h2>
+<p>Elige el modelo y los clips del mismo personaje. Funciona con GLB y con los clips .bin de Last Rite. No requiere Blender. Las texturas deben estar incrustadas.</p>
+<label>Modelo<input id="model" type="file" accept=".glb,.bin"></label>
+<label>Archivos de animación (puedes seleccionar varios)<input id="clipFiles" type="file" accept=".glb,.bin" multiple></label>
+<label>O selecciona una carpeta de clips<input id="clipFolder" type="file" webkitdirectory multiple></label>
+<input id="filter" placeholder="Buscar: idle, walk, battle, ui…" aria-label="Filtrar animaciones">
+<button id="all">Marcar visibles</button><button id="none">Desmarcar todas</button><small id="count"></small>
+<div id="clips"></div><button id="pack">Empaquetar y descargar GLB</button>
+<small>Incluye las animaciones que ya tenga el modelo. Si un archivo contiene varios clips, se añaden todos. No crea física ni retargetea esqueletos diferentes.</small></section>
+<section><h2>2. Instalar en el visor</h2><p>Elige un GLB terminado o indica carpetas exportadas de FModel para convertir modelo, animaciones, perfil y colisores.</p>
+<label>GLB terminado<input id="installFile" type="file" accept=".glb"></label>
+<details><summary>Avanzado: carpetas FModel / UEFormat / RAW</summary><label>Rutas completas, una por línea<textarea id="sources" rows="3" placeholder="C:\Mis exports\Zhezhi"></textarea></label><small>Si seleccionas un GLB arriba, las rutas no se usan. Blender y sus addons son necesarios para convertir UEFormat.</small></details>
+<div class="row"><label>Nombre<input id="name" placeholder="Nombre del personaje"></label><label>ID único<input id="id" placeholder="mi-personaje"></label><label>Altura (metros)<input id="height" type="number" min="0.1" max="9" step="0.01" value="1.75"></label></div>
+<label><input id="replace" type="checkbox"> Actualizar si el ID ya existe (puede sobrescribir archivos instalados)</label>
+<label><input id="rigInstall" type="checkbox"> Generar también Rigify en Blender</label>
+<button id="install">Instalar personaje</button></section>
+<section><h2>3. Revisar o generar Rigify</h2><label>Personaje instalado<select id="character"></select></label><button id="rig">Generar .blend con Rigify</button><button id="doctor">Revisar instalaciones</button><p>Rigify requiere Blender y WuWa Character Setup. El .blend se guarda junto al modelo instalado. La generación actual usa el rig híbrido del addon (ORG/DEF).</p><pre id="log">Aquí aparecerá el progreso.</pre></section>
+<div id="status" role="status" aria-live="polite">Listo. Selecciona una operación.</div><script src="/app.js" defer></script></body></html>

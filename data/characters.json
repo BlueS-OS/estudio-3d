@@ -1,0 +1,16 @@
+{
+  "game": "Modelos 3D",
+  "characters": [
+    {
+      "id": "placeholder",
+      "name": "Robot de prueba",
+      "subtitle": "modelo CC0 · valida el visor",
+      "file": "assets/chars/placeholder/RobotExpressive.glb",
+      "height": 1.8,
+      "animation": "Idle",
+      "credit": "RobotExpressive por Tomás Laulhé (CC0), modificado por Don McCurdy.",
+      "voices": [],
+      "backgrounds": {}
+    }
+  ]
+}
