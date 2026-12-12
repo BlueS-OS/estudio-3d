@@ -165,7 +165,72 @@ terminal mientras lo usas. No hay lanzador ni aplicación de escritorio.
 - **Instalar**: elige un GLB o indica carpetas FModel (una ruta por línea), nombre,
   ID y altura. Para actualizar un ID existente debes marcar la confirmación.
 - **Rigify**: selecciona un personaje instalado y genera su `.blend` con Blender.
+- **Crear variante de proporciones**: elige un GLB instalado con el rig de
+  Zhezhi/Bip001, ajusta cabeza, torso, hombros, caderas, brazos, muslos y
+  pantorrillas (50–150 % de la base) y usa un ID nuevo.
+  Por defecto prueba cabeza al 110 % y piernas al 92 %. Conserva el rig, los
+  pesos, las texturas, los morphs y los clips; corrige el reposo, los inverse
+  bind matrices y las traslaciones animadas. Guarda y registra otro GLB en
+  `assets/chars/<ID>/`, sin sobrescribir la base. Puede guardar también
+  `prueba.blend` con las acciones (sin Rigify). Requiere Blender, pero no addons
+  ni una instalación separada de Python/numpy. No hay previsualización en vivo.
+  Las proporciones se aplican a la base seleccionada: usar una variante acumula
+  los cambios. Revisa manos, pies y ropa por clip; no corrige contactos con IK.
+  Los clips extra se incorporan antes del ajuste y los colisores del cuerpo se
+  deducen del nuevo esqueleto, no se copian con sus dimensiones antiguas.
+- **Ajustar a referencia** (dentro de Crear variante): carga JPG/PNG/WebP local,
+  elige una sola vista frontal de pie y marca 11 puntos guiados: coronilla sin
+  mechón, barbilla, hombros, caderas, rodilla, tobillo, codo, muñeca y suelo.
+  Las extremidades se marcan del lado izquierdo de la imagen. Puedes ampliar,
+  arrastrar, deshacer y exportar/importar los puntos en JSON. Pulsa **Calcular
+  proporciones** y después **Crear variante**. La imagen nunca se envía al
+  servidor: solo pasan las coordenadas y dimensiones. El servidor obtiene la
+  base del rig y vuelve a calcular los factores, sin confiar en porcentajes del
+  navegador. Guarda `reference.json` junto al resultado para reproducirlo.
+  La guía naranja es el esqueleto original a igual altura, no la malla ajustada.
+  No hay detección automática, reconstrucción 3D ni cambio de ropa/rostro/pelo.
+  La barbilla base se aproxima mediante `Bip001Head`; las articulaciones ocultas
+  por ropa, profundidad y perspectivas requieren revisión. Usa vistas frontales
+  con poca perspectiva. Ajustes fuera del rango admitido se rechazan, no se
+  recortan silenciosamente. Editar un porcentaje desvincula la referencia; vuelve
+  a calcular si quieres usarla. La altura en metros es opcional y solo controla
+  el encuadre/escala del visor: una imagen sin escala no determina estatura real.
+  Por defecto se conservan brazos y hombros: la pose A y las mangas introducen
+  demasiado error en esas medidas 2D. Puedes desactivar esta protección para
+  probar el ajuste completo. El `.blend` de referencia se deja con los brazos
+  relajados para comparar, sin modificar el reposo ni los clips. Los cristales
+  de Zhezhi se adaptan al render de Blender para no tapar los ojos con el mapa
+  negro de reflejos del juego.
+  En el `.blend` se omiten los mapas `_N` empaquetados de cuerpo de Zhezhi:
+  no son normales RGB estándar y oscurecen el cuerpo en Cycles. Es una vista
+  simplificada de materiales para revisar proporciones, no el shader del juego.
 - **Revisar instalaciones**: muestra el informe del doctor en el propio panel.
+- **Presets** (dentro de Crear variante): guarda tus porcentajes y altura
+  opcional en `data/proportions-presets.local.json` (privado, ignorado por Git),
+  o importa/exporta un preset JSON para conservarlo
+  o compartirlo. Aplicarlo desvincula la referencia y no crea archivos hasta
+  pulsar Crear variante. No sobrescribe nombres existentes. Restablecer a
+  100 % solo cambia los controles, nunca la base. Cada preset se aplica sobre
+  el modelo seleccionado; usar una variante acumula los cambios.
+  Persisten aunque cambie el puerto o reinicies el panel. Guardar comprueba la
+  revisión del archivo para no pisar cambios de otro panel abierto.
+- **Comparar antes / después**: carga dos GLB instalados, desliza la división
+  y gira una cámara compartida. Igualar altura permite comparar las proporciones;
+  desactívalo para ver las alturas del manifiesto. Selecciona una animación
+  común para reproducir ambas al mismo tiempo, pausar o mover la línea de tiempo.
+  El bucle usa la duración menor de los dos clips. Es un visor de diagnóstico
+  de archivos ya guardados, no una deformación en vivo: materiales simplificados,
+  sin física secundaria, sin clips extra externos y sin ajuste de contactos.
+  Los GLB deben ser autocontenidos y estar dentro de `assets/chars/` (máximo
+  512 MB cada uno). Los modelos vacíos se rechazan con un mensaje explicativo.
+  La comparación usa GPU/memoria; **Cerrar y liberar modelos** descarga sus
+  recursos. La reproducción se suspende al ocultar la pestaña o el comparador.
+  En pausa solo se vuelve a dibujar al mover cámara, división o controles para
+  evitar consumo continuo de GPU.
+- **Progreso recuperable**: recargar el panel recupera el trabajo activo de
+  esa misma terminal, sin ejecutarlo otra vez. Muestra tiempo transcurrido y
+  permite descargar el informe como texto. Durante un trabajo los controles
+  quedan bloqueados para evitar cambiar parámetros a mitad de la operación.
 
 El servidor solo escucha en `127.0.0.1`, usa una clave de sesión y no envía tus
 archivos a Internet. Los archivos seleccionados se copian temporalmente al proceso
@@ -179,6 +244,25 @@ Si un archivo tiene varias animaciones, se añaden todas las de ese archivo.
 
 También se mantienen los comandos anteriores. Para no abrir el navegador:
 `node tools/wuwa.mjs ui --no-open`. Para ver la ayuda: `node tools/wuwa.mjs help`.
+
+La misma operación de proporciones desde la terminal (ID nuevo obligatorio):
+
+```powershell
+node tools/wuwa.mjs variant --source zhezhi --id zhezhi-manga-01 --name "Zhezhi · prueba manga" --head-scale 1.10 --leg-scale 0.92 --blend
+
+# Usar un perfil de puntos exportado por el panel (o reference.json de otra prueba)
+node tools/wuwa.mjs variant --source zhezhi --id zhezhi-referencia-02 --reference "C:\ruta\referencia-puntos.json" --height 1.60 --blend
+```
+
+Los controles adicionales también tienen flags: `--torso-scale`,
+`--shoulder-scale`, `--hip-scale`, `--arm-scale`, `--thigh-scale` y `--calf-scale`.
+Por defecto son `1`. El factor de muslos/pantorrillas se multiplica por el de
+piernas global. Al usar `--reference`, los factores se calculan desde sus puntos.
+
+Pruebas de herramientas: `node --test tools/tests/*.test.mjs`. Para incluir la
+generación real de GLB y `.blend`, define `WUWA_TEST_BLENDER` con la ruta al
+ejecutable de Blender antes de ejecutar las pruebas. Solo usa modelos sintéticos
+y carpetas temporales; no modifica personajes instalados.
 
 ## Instalar un personaje en un comando
 

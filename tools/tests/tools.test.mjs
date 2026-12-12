@@ -37,12 +37,63 @@ test('Panel local: autenticación, origen y carga de GLB', async () => {
   const ui = await startUI({ open: false });
   const headers = { Authorization: `Bearer ${ui.token}` };
   try {
-    assert.equal((await fetch(ui.origin)).status, 200);
+    const panel = await fetch(ui.origin);
+    assert.equal(panel.status, 200);
+    const html = await panel.text();
+    assert.match(panel.headers.get('content-security-policy'), /nonce-/);
+    assert.ok(!html.includes('IMPORTMAP_NONCE'));
+    for (const id of ['variantSource', 'headPercent', 'legPercent', 'variantId', 'variantBlend', 'variant', 'referenceCanvas', 'referenceCalculate', 'referenceImage']) {
+      assert.ok(html.includes(`id="${id}"`), id);
+    }
     assert.equal((await fetch(`${ui.origin}/api/characters`)).status, 403);
+    assert.equal((await fetch(`${ui.origin}/api/reference-base?source=placeholder`)).status, 403);
+    assert.equal((await fetch(`${ui.origin}/api/model?id=placeholder`)).status, 403);
+    assert.equal((await fetch(`${ui.origin}/api/model?id=../no-existe`, { headers })).status, 400);
+    const model = await fetch(`${ui.origin}/api/model?id=placeholder`, { headers });
+    assert.equal(model.status, 200);
+    assert.equal(model.headers.get('cache-control'), 'no-store');
+    assert.equal(Buffer.from(await model.arrayBuffer()).toString('ascii', 0, 4), 'glTF');
+    assert.equal((await fetch(`${ui.origin}/vendor/three.module.js`)).status, 200);
+    assert.equal((await fetch(`${ui.origin}/vendor/%2e%2e%2ftools%2fwuwa-ui.mjs`)).status, 400);
+    assert.equal((await fetch(`${ui.origin}/compare.js`)).status, 200);
+    assert.equal((await fetch(`${ui.origin}/presets.mjs`)).status, 200);
+    assert.equal((await fetch(`${ui.origin}/reference-math.mjs`)).status, 200);
+    assert.equal((await fetch(`${ui.origin}/reference.js`)).status, 200);
+    assert.equal((await fetch(`${ui.origin}/api/reference-base?source=no-existe`, { headers })).status, 400);
     assert.equal((await fetch(`${ui.origin}/api/characters`, { headers: { ...headers, Origin: 'https://otro.test' } })).status, 403);
     assert.equal((await fetch(`${ui.origin}/api/characters`, { headers })).status, 200);
+    const characters = await (await fetch(`${ui.origin}/api/characters`, { headers })).json();
+    const base = characters[0].id;
+    for (const change of [{ id: '../fuera' }, { headScale: 2 }, { legScale: null }, { id: base }, { blend: 'yes' }]) {
+      const invalid = await fetch(`${ui.origin}/api/task`, { method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'variant', source: base, id: 'panel-validation-test', ...change }) });
+      assert.equal(invalid.status, 400);
+    }
+    assert.equal((await (await fetch(`${ui.origin}/api/job`, { headers })).json()).running, false);
     const response = await fetch(`${ui.origin}/api/upload`, { method: 'POST', headers, body: fixture({ asset: { version: '2.0' }, meshes: [{}], buffers: [{ byteLength: 8 }] }) });
     assert.equal(response.status, 200);
     assert.equal((await response.json()).meshes, 1);
+  } finally { ui.stop(); }
+});
+
+test('Panel: progreso consultable tras recargar y metadatos de duración', async () => {
+  const ui = await startUI({ open: false });
+  const headers = { Authorization: `Bearer ${ui.token}`, 'Content-Type': 'application/json' };
+  try {
+    const started = await fetch(`${ui.origin}/api/task`, { method: 'POST', headers, body: JSON.stringify({ action: 'doctor' }) });
+    assert.equal(started.status, 200);
+    await fetch(ui.origin); // Recargar el documento no dispara otra tarea.
+    let job;
+    const deadline = Date.now() + 10000;
+    do {
+      job = await (await fetch(`${ui.origin}/api/job`, { headers })).json();
+      if (!job.running) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    } while (Date.now() < deadline);
+    assert.equal(job.action, 'doctor'); assert.equal(job.running, false);
+    assert.ok(job.startedAt > 0); assert.ok(job.finishedAt >= job.startedAt); assert.ok(job.log.length);
+    const restored = await (await fetch(`${ui.origin}/api/job`, { headers })).json();
+    assert.equal(restored.startedAt, job.startedAt);
   } finally { ui.stop(); }
 });

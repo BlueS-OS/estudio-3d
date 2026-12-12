@@ -940,6 +940,8 @@ function help() {
   node tools/wuwa.mjs pack <modelo.glb> <clip.glb> [...] --out <salida.glb>
   node tools/wuwa.mjs doctor [--id <id>] [--json]
   node tools/wuwa.mjs rig --id <id> [--out <ruta.blend>]
+  node tools/wuwa.mjs variant --source <id> --id <nuevo-id> [--head-scale 1.10] [--leg-scale 0.92] [--blend]
+  node tools/wuwa.mjs variant --source <id> --id <nuevo-id> --reference <puntos.json> [--height 1.60] [--blend]
   node tools/wuwa.mjs physics <json> --id <id>
   node tools/wuwa.mjs colliders <ABP> --id <id>
 
@@ -969,6 +971,16 @@ const command = args._.shift() || 'ui';
 
 try {
   switch (command) {
+    case 'variant': {
+      const { createVariant } = await import('./variants.mjs');
+      const { proportionFields } = await import('./ui/reference-math.mjs');
+      createVariant({ root: ROOT, blender: findBlender(get(args, 'blender')),
+        source: get(args, 'source'), id: get(args, 'id'), name: args.opts.name,
+        ...Object.fromEntries(Object.entries(proportionFields).map(([key, [, flag, fallback]]) => [key, get(args, flag, fallback)])),
+        ...(args.opts.reference ? { reference: JSON.parse(fs.readFileSync(args.opts.reference, 'utf8')) } : {}),
+        ...(args.opts.height !== undefined ? { height: args.opts.height } : {}), blend: has(args, 'blend') });
+      break;
+    }
     case 'pack': {
       const { packGlb } = await import('./pack-glb.mjs');
       const [model, ...clips] = args._;
