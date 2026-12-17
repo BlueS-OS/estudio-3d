@@ -13,6 +13,7 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { VignetteShader } from 'three/addons/shaders/VignetteShader.js';
 import { SecondaryMotion } from './secondary.js';
 import { readPoseFromFile, matchBoneName } from './poseImport.js';
+import { outlineProfileForMaterial } from './wuwaOutline.js';
 
 const FRAME = 1 / 30;
 const UP = new THREE.Vector3(0, 1, 0);
@@ -94,7 +95,7 @@ function patchWarfarinMaterial(mat) {
 // profundidad, la cáscara nunca atraviesa la superficie del personaje (las motas
 // negras que salían con el desplazamiento en espacio de objeto) y el grosor queda
 // constante en píxeles, se mire desde donde se mire.
-function createOutlineMaterial(color, thicknessUniform, resolution, skinned) {
+function createOutlineMaterial(color, thicknessUniform, resolution, skinned, profile = null, vertexGreen = false) {
   const mat = new THREE.MeshBasicMaterial({
     color: new THREE.Color(color),
     side: THREE.BackSide,
@@ -105,9 +106,12 @@ function createOutlineMaterial(color, thicknessUniform, resolution, skinned) {
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uOutlineThickness = thicknessUniform;
     shader.uniforms.uOutlineResolution = { value: resolution };
+    shader.uniforms.uOutlinePartWidth = { value: profile?.width ? profile.width / 0.12 : 1 };
     shader.vertexShader =
       'uniform float uOutlineThickness;\n' +
       'uniform vec2 uOutlineResolution;\n' +
+      'uniform float uOutlinePartWidth;\n' +
+      (vertexGreen ? 'attribute vec3 color;\n' : '') +
       (skinned ? '#define OUTLINE_SKINNED\n' : '') +
       shader.vertexShader;
     shader.vertexShader = shader.vertexShader.replace(
@@ -138,13 +142,15 @@ function createOutlineMaterial(color, thicknessUniform, resolution, skinned) {
         if ( outlineLen > 1e-5 && uOutlineThickness > 0.0 ) {
           vec2 outlineAspect = vec2( uOutlineResolution.y / max( uOutlineResolution.x, 1.0 ), 1.0 );
           gl_Position.xy += ( outlineDir / outlineLen ) * outlineAspect
-            * uOutlineThickness * ( 2.0 / max( uOutlineResolution.y, 1.0 ) ) * gl_Position.w;
+            * uOutlineThickness * uOutlinePartWidth
+            ${vertexGreen ? '* mix( 0.35, 1.0, clamp( color.g, 0.0, 1.0 ) )' : ''}
+            * ( 2.0 / max( uOutlineResolution.y, 1.0 ) ) * gl_Position.w;
         }
       `,
     );
   };
 
-  mat.customProgramCacheKey = () => WARFARIN_OUTLINE_KEY + (skinned ? ':skin' : '');
+  mat.customProgramCacheKey = () => WARFARIN_OUTLINE_KEY + (skinned ? ':skin' : '') + (vertexGreen ? ':vertex-green' : '');
   return mat;
 }
 
@@ -565,6 +571,8 @@ export class Viewer {
     this.referenceFaceOutline = false;
     this.referenceOriginals = new Map();
     this.referenceMaterials = [];
+    this.flatWuwaOriginals = new Map();
+    this.flatWuwaMaterials = [];
 
     // Pose manual (FK) sobre el esqueleto ya cargado. Los marcadores viven en
     // la escena (no en el modelo) para que el GLB exportado no los incluya.
@@ -941,7 +949,7 @@ export class Viewer {
     this.fit(model, character);
 
     // Configurar Sobel outline pass si está activo
-    this.sobelPass.enabled = !!this.outlineEnabled && this.shaderMode !== 'warfarin';
+    this.sobelPass.enabled = !!this.outlineEnabled && this.shaderMode === 'post';
 
     // Guardar la pose de reposo/bind antes de reproducir cualquier animación.
     this.captureBindPose(model);
@@ -954,8 +962,9 @@ export class Viewer {
 
     // Modo Warfarin: contorno por "cáscara" invertida (se hace tras el fit
     // para que el contorno no altere el encuadre calculado).
-    if (this.shaderMode === 'warfarin') {
-      this.applyWarfarinMode();
+    if (this.shaderMode !== 'post') {
+      if (this.shaderMode === 'flat-wuwa') this.applyFlatWuwaMaterials();
+      if (this.referenceStyle === 'normal') this.applyWarfarinMode();
     }
 
     // Si el usuario venía en modo referencia, se aplica al modelo nuevo.
@@ -1079,6 +1088,12 @@ export class Viewer {
     const color = this.outlineColor || '#0b0e14';
     const visible = this.hullOutlineVisible();
     const faceOn = this.referenceStyle === 'lines' && this.referenceFaceOutline;
+    const gameStyle = ['wuwa', 'flat-wuwa'].includes(this.shaderMode) && this.referenceStyle === 'normal';
+    let zhezhiModel = false;
+    if (gameStyle) root.traverse((obj) => {
+      const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+      if (materials.some((mat) => outlineProfileForMaterial(mat?.name))) zhezhiModel = true;
+    });
 
     root.traverse((obj) => {
       if (!obj.isMesh || obj.userData.warfarinOutline) return;
@@ -1094,19 +1109,29 @@ export class Viewer {
       const outlineDetail = (mat) => isEyeContourMaterial(mat)
         || (faceOn && isFaceContourMaterial(mat));
       const excluded = (mat) => isGlassMaterial(mat)
+        || (zhezhiModel && !outlineProfileForMaterial(mat?.name))
         || (isFacialOutlineMaterial(mat) && !outlineDetail(mat)
           && !(this.referenceStyle !== 'lines' && isFaceContourMaterial(mat)));
       if (sourceMaterials.every(excluded)) return;
 
-      const outlineMat = createOutlineMaterial(
-        color,
-        this.outlineThicknessUniform,
-        this.outlineResolution,
-        !!obj.isSkinnedMesh,
-      );
+      const outlineMaterials = sourceMaterials.map((mat) => {
+        if (excluded(mat)) return null;
+        const profile = gameStyle ? outlineProfileForMaterial(mat?.name) : null;
+        // No hay color explícito en todos los MI_*_OL: derivar uno tenue del
+        // material base, sin afirmar que reproduce el shader original.
+        const derived = mat?.color?.clone().multiplyScalar(0.20) || new THREE.Color(color);
+        return createOutlineMaterial(
+          profile?.color || (profile ? derived : color),
+          this.outlineThicknessUniform,
+          this.outlineResolution,
+          !!obj.isSkinnedMesh,
+          profile,
+          !!profile && !!geometry.attributes.color,
+        );
+      });
       const hiddenMat = new THREE.MeshBasicMaterial({ visible: false });
 
-      const hullMaterials = sourceMaterials.map((mat) => excluded(mat) ? hiddenMat : outlineMat);
+      const hullMaterials = outlineMaterials.map((mat) => mat || hiddenMat);
       // Con un array de un solo material el renderer no dibuja nada si la
       // geometría no tiene grupos (caso habitual en GLB de un solo primitivo).
       const hullMaterial = hullMaterials.length === 1 ? hullMaterials[0] : hullMaterials;
@@ -1136,7 +1161,7 @@ export class Viewer {
       hull.visible = visible && obj.visible;
 
       obj.parent.add(hull);
-      this.outlineHulls.push({ hull, source: obj, materials: [outlineMat, hiddenMat], radius });
+      this.outlineHulls.push({ hull, source: obj, materials: [...outlineMaterials.filter(Boolean), hiddenMat], radius });
     });
 
     this.applyHullOutlineStyle();
@@ -1157,7 +1182,7 @@ export class Viewer {
     // El estilo "línea" del modo referencia usa la misma cáscara invertida.
     if (this.referenceStyle === 'lines') return (this.outlineStrength ?? 3) > 0;
     return (
-      this.shaderMode === 'warfarin' &&
+      this.shaderMode !== 'post' &&
       this.outlineWanted !== false &&
       (this.outlineStrength ?? 3) > 0 &&
       (this.warfarinOutlineWidth ?? 0) > 0
@@ -1179,13 +1204,14 @@ export class Viewer {
     if (this.outlineThicknessUniform) this.outlineThicknessUniform.value = factor * 400;
 
     for (const entry of this.outlineHulls) {
-      const mat = entry.materials[0];
-      if (mat.opacity !== alpha) mat.opacity = alpha;
-      const transparent = alpha < 1;
-      if (mat.transparent !== transparent) {
-        mat.transparent = transparent;
-        mat.depthWrite = !transparent;
-        mat.needsUpdate = true;
+      for (const mat of entry.materials.slice(0, -1)) {
+        if (mat.opacity !== alpha) mat.opacity = alpha;
+        const transparent = alpha < 1;
+        if (mat.transparent !== transparent) {
+          mat.transparent = transparent;
+          mat.depthWrite = !transparent;
+          mat.needsUpdate = true;
+        }
       }
       const wantVisible = visible && (entry.source?.visible ?? true);
       if (entry.hull.visible !== wantVisible) entry.hull.visible = wantVisible;
@@ -1205,7 +1231,7 @@ export class Viewer {
   }
 
   applyWarfarinMode() {
-    warfarinRim.intensity.value = this.warfarinRimIntensity;
+    warfarinRim.intensity.value = this.shaderMode === 'warfarin' ? this.warfarinRimIntensity : 0;
     this.buildOutlineHulls(this.model);
   }
 
@@ -1256,6 +1282,7 @@ export class Viewer {
     this.referenceOriginals.clear();
     for (const mat of this.referenceMaterials) mat.dispose();
     this.referenceMaterials = [];
+    this.restoreFlatWuwaMaterials();
     this.secondary?.dispose();
     this.secondary = null;
     this.groundAlign = null;
@@ -1981,6 +2008,26 @@ export class Viewer {
     if (this.referenceStyle === 'lines' && this.model) this.applyReferenceStyle('lines');
   }
 
+  // Motor de prueba: mismo material sin luces que «Plano», pero con propiedad
+  // separada para poder volver al render original sin alterar Referencia.
+  applyFlatWuwaMaterials() {
+    if (!this.model || this.referenceStyle !== 'normal' || this.flatWuwaOriginals.size) return;
+    this.model.traverse((obj) => {
+      if (!obj.isMesh || obj.userData.warfarinOutline) return;
+      this.flatWuwaOriginals.set(obj, obj.material);
+      const originals = Array.isArray(obj.material) ? obj.material : [obj.material];
+      const swapped = originals.map((mat) => this.makeReferenceMaterial(mat, 'flat', this.flatWuwaMaterials));
+      obj.material = Array.isArray(obj.material) ? swapped : swapped[0];
+    });
+  }
+
+  restoreFlatWuwaMaterials() {
+    for (const [obj, material] of this.flatWuwaOriginals) obj.material = material;
+    this.flatWuwaOriginals.clear();
+    for (const mat of this.flatWuwaMaterials) mat.dispose();
+    this.flatWuwaMaterials.length = 0;
+  }
+
   // Sustituye los materiales del modelo por versiones planas:
   //   flat       → color base sin luces (para calcar)
   //   silhouette → figura en negro (para estudiar la forma)
@@ -1988,6 +2035,7 @@ export class Viewer {
   applyReferenceStyle(style = this.referenceStyle) {
     this.referenceStyle = REFERENCE_STYLES.has(style) ? style : 'normal';
     this.restoreReferenceMaterials();
+    if (this.referenceStyle !== 'normal') this.restoreFlatWuwaMaterials();
 
     if (this.model && this.referenceStyle !== 'normal') {
       this.model.traverse((obj) => {
@@ -1998,13 +2046,16 @@ export class Viewer {
         obj.material = Array.isArray(obj.material) ? swapped : swapped[0];
       });
       if (this.referenceStyle === 'lines') this.buildOutlineHulls(this.model);
+    } else if (this.model && this.shaderMode !== 'post') {
+      if (this.shaderMode === 'flat-wuwa') this.applyFlatWuwaMaterials();
+      this.applyWarfarinMode();
     }
 
     this.applyReferenceBackground(this.referenceStyle === 'normal' ? null : this.referenceBg);
     return this.referenceStyle;
   }
 
-  makeReferenceMaterial(source, style) {
+  makeReferenceMaterial(source, style, owned = this.referenceMaterials) {
     const flat = style === 'flat';
     // En "Línea" la cara y los ojos necesitan su textura: si todo se pinta
     // blanco se borran pupilas, boca y cejas. Con la cara blanca, el iris
@@ -2041,7 +2092,7 @@ export class Viewer {
     }
     if (style === 'silhouette') mat.color.set(0x14181d);
     if (flat && !source?.map && source?.color) mat.color.copy(source.color);
-    this.referenceMaterials.push(mat);
+    owned.push(mat);
     return mat;
   }
 
@@ -2050,9 +2101,7 @@ export class Viewer {
     this.referenceOriginals.clear();
     for (const mat of this.referenceMaterials) mat.dispose();
     this.referenceMaterials = [];
-    const rebuildWarfarin = this.shaderMode === 'warfarin' && this.referenceStyle === 'normal';
     this.clearOutlineHulls();
-    if (rebuildWarfarin) this.applyWarfarinMode();
   }
 
   // Fondo del escenario. `null` devuelve el fondo normal del visor.
@@ -3518,7 +3567,7 @@ export class Viewer {
   setVignette(on) {
     this.vignetteWanted = !!on;
     if (!this.vignettePass) return;
-    this.vignettePass.enabled = !!on && this.shaderMode !== 'warfarin';
+    this.vignettePass.enabled = !!on && this.shaderMode === 'post';
   }
 
   setVignetteAmount(amount) {
@@ -3530,7 +3579,7 @@ export class Viewer {
     this.outlineWanted = !!on;
     if (this.outlinePass) {
       // En modo Warfarin el contorno va en el material: no se activa el pase.
-      this.outlinePass.enabled = !!on && this.shaderMode !== 'warfarin';
+      this.outlinePass.enabled = !!on && this.shaderMode === 'post';
     }
     this.applyHullOutlineStyle();
   }
@@ -3556,8 +3605,10 @@ export class Viewer {
   setOutlineColor(hex) {
     this.outlineColor = hex;
     if (this.outlinePass) this.outlinePass.visibleEdgeColor.set(hex);
-    for (const entry of this.outlineHulls || []) {
-      entry.materials[0]?.color.set(hex);
+    if (this.shaderMode === 'warfarin' || this.referenceStyle === 'lines') {
+      for (const entry of this.outlineHulls || []) {
+        for (const mat of entry.materials.slice(0, -1)) mat.color.set(hex);
+      }
     }
   }
 
@@ -3565,7 +3616,7 @@ export class Viewer {
   setSobelOutline(on) {
     this.outlineEnabled = !!on;
     if (!this.sobelPass) return;
-    this.sobelPass.enabled = !!on && this.shaderMode !== 'warfarin';
+    this.sobelPass.enabled = !!on && this.shaderMode === 'post';
   }
 
   setSobelStrength(value) {
@@ -3626,13 +3677,15 @@ export class Viewer {
   }
 
   setShaderMode(mode) {
-    const next = mode === 'warfarin' ? 'warfarin' : 'post';
+    const next = ['warfarin', 'wuwa', 'flat-wuwa'].includes(mode) ? mode : 'post';
     if (next === this.shaderMode) return;
-    const warfarin = next === 'warfarin';
+    const warfarin = next !== 'post';
+    this.clearOutlineHulls();
+    if (this.shaderMode === 'flat-wuwa') this.restoreFlatWuwaMaterials();
 
     if (warfarin) {
       // Recordar qué pases tenía activos el usuario en post-proceso.
-      this.postPassState = {
+      if (this.shaderMode === 'post') this.postPassState = {
         bloom: this.bloomPass ? this.bloomPass.enabled : true,
         sobel: this.sobelPass ? this.sobelPass.enabled : false,
         outline: this.outlinePass ? this.outlinePass.enabled : true,
@@ -3646,7 +3699,7 @@ export class Viewer {
       const saved = this.postPassState || {};
       if (this.bloomPass) this.bloomPass.enabled = saved.bloom !== false;
       if (this.sobelPass) this.sobelPass.enabled = !!saved.sobel && !!this.outlineEnabled;
-      if (this.outlinePass) this.outlinePass.enabled = saved.outline !== false;
+      if (this.outlinePass) this.outlinePass.enabled = saved.outline !== false && this.outlineWanted !== false;
       if (this.vignettePass) this.vignettePass.enabled = !!saved.vignette;
     }
 
@@ -3654,7 +3707,8 @@ export class Viewer {
 
     // Sin recargar el modelo (65 MB): solo se añade o se quita el contorno.
     if (warfarin) {
-      this.applyWarfarinMode();
+      if (next === 'flat-wuwa') this.applyFlatWuwaMaterials();
+      if (this.referenceStyle === 'normal') this.applyWarfarinMode();
     } else {
       this.disableWarfarinMode();
     }
