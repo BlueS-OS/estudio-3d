@@ -177,7 +177,7 @@ function readSettings() {
     ? [...new Set(saved.forgottenModels.filter((id) => typeof id === 'string'))]
     : [];
   saved.removedModels = saved.removedModels.filter((id) => !saved.forgottenModels.includes(id));
-  if (!['post', 'warfarin', 'wuwa', 'flat-wuwa'].includes(saved.shaderMode)) saved.shaderMode = 'post';
+  if (!['post', 'warfarin', 'wuwa', 'flat-wuwa', 'encore'].includes(saved.shaderMode)) saved.shaderMode = 'post';
   // El estilo experimental 3D pálido se retiró: conservar la referencia en Línea.
   if (saved.referenceStyle === 'pale3d') saved.referenceStyle = 'lines';
   if (saved.speed != null && !Number.isFinite(Number(saved.speed))) saved.speed = 1;
@@ -357,7 +357,7 @@ async function init() {
 
   const params = new URLSearchParams(location.search);
   const shaderParam = params.get('shader');
-  if (shaderParam === 'warfarin' || shaderParam === 'post') {
+  if (['warfarin', 'post', 'wuwa', 'flat-wuwa', 'encore'].includes(shaderParam)) {
     state.shaderMode = shaderParam;
     viewer.setShaderMode(shaderParam);
     saveSettings();
@@ -1366,13 +1366,14 @@ function renderDisplay() {
           <option value="warfarin" ${viewer.shaderMode === 'warfarin' ? 'selected' : ''}>Entintado (luz de borde + contorno)</option>
           <option value="wuwa" ${viewer.shaderMode === 'wuwa' ? 'selected' : ''}>WuWa · contorno aproximado (Zhezhi)</option>
           <option value="flat-wuwa" ${viewer.shaderMode === 'flat-wuwa' ? 'selected' : ''}>Plano + WuWa · prueba</option>
+          <option value="encore" ${viewer.shaderMode === 'encore' ? 'selected' : ''}>Encore · experimental</option>
         </select>
       </div>
       <div class="slider-field">
         <div class="slider-head"><span>Luz de borde</span><output id="warfarin-rim-out">${state.warfarinRim.toFixed(2)}</output></div>
         <input id="warfarin-rim" type="range" min="0" max="2" step="0.05" value="${state.warfarinRim}" />
       </div>
-      <p class="panel-note"><strong>Post-proceso:</strong> Sobel, bloom, viñeteo y OutlinePass. <strong>Entintado:</strong> luz de borde y contorno tipo anime. <strong>WuWa:</strong> contorno aproximado por pieza. <strong>Plano + WuWa:</strong> prueba con los colores sin luces de Plano y el contorno de Zhezhi; no modifica el estilo Plano de Referencia.</p>
+      <p class="panel-note"><strong>Post-proceso:</strong> Sobel, bloom, viñeteo y OutlinePass. <strong>Entintado:</strong> luz de borde y contorno tipo anime. <strong>WuWa:</strong> contorno aproximado por pieza. <strong>Plano + WuWa:</strong> prueba con los colores sin luces de Plano y el contorno de Zhezhi; no modifica el estilo Plano de Referencia. <strong>Encore:</strong> referencia visual experimental con contorno e iluminación propios; conserva nuestros clips y permite morphs animados cuando el clip los trae.</p>
     </div>
 
     <div class="panel-section">
@@ -1580,7 +1581,7 @@ function renderDisplay() {
   bindSlider('physics-strength', 'physicsStrength', v => viewer.setSecondaryMotion(state.physics, v, state.physicsCollide), v => v.toFixed(2));
 
   $('#shader-mode')?.addEventListener('change', (e) => {
-    state.shaderMode = ['warfarin', 'wuwa', 'flat-wuwa'].includes(e.target.value) ? e.target.value : 'post';
+    state.shaderMode = ['warfarin', 'wuwa', 'flat-wuwa', 'encore'].includes(e.target.value) ? e.target.value : 'post';
     viewer.setShaderMode(state.shaderMode);
     saveSettings();
   });

@@ -13,7 +13,8 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { VignetteShader } from 'three/addons/shaders/VignetteShader.js';
 import { SecondaryMotion } from './secondary.js';
 import { readPoseFromFile, matchBoneName } from './poseImport.js';
-import { outlineProfileForMaterial } from './wuwaOutline.js';
+import { outlineProfileForMaterial, faceHullVisibleAtSize } from './wuwaOutline.js';
+import { ExpressionEngine, hasBakedSecondary, retargetTracks, createOutlineMaterial, encoreOutlineProfile, ENCORE_LIGHTING, parseFaceOutlineData } from './engine/index.js';
 
 const FRAME = 1 / 30;
 const UP = new THREE.Vector3(0, 1, 0);
@@ -47,7 +48,6 @@ const warfarinRim = {
 };
 
 const WARFARIN_RIM_KEY = 'wuwa-warfarin-rim';
-const WARFARIN_OUTLINE_KEY = 'wuwa-warfarin-outline';
 
 // Añade un rim light tipo Fresnel al material estándar SIN sustituirlo, de forma
 // que se conservan texturas, skinning, morph targets, sombras y tone mapping.
@@ -88,70 +88,6 @@ function patchWarfarinMaterial(mat) {
 
   mat.customProgramCacheKey = () => WARFARIN_RIM_KEY;
   mat.needsUpdate = true;
-}
-
-// Material del contorno: "cáscara" invertida (BackSide) desplazada **en espacio de
-// pantalla** a lo largo de la normal proyectada. Al no mover el vértice en
-// profundidad, la cáscara nunca atraviesa la superficie del personaje (las motas
-// negras que salían con el desplazamiento en espacio de objeto) y el grosor queda
-// constante en píxeles, se mire desde donde se mire.
-function createOutlineMaterial(color, thicknessUniform, resolution, skinned, profile = null, vertexGreen = false) {
-  const mat = new THREE.MeshBasicMaterial({
-    color: new THREE.Color(color),
-    side: THREE.BackSide,
-    toneMapped: false,
-    fog: false,
-  });
-
-  mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uOutlineThickness = thicknessUniform;
-    shader.uniforms.uOutlineResolution = { value: resolution };
-    shader.uniforms.uOutlinePartWidth = { value: profile?.width ? profile.width / 0.12 : 1 };
-    shader.vertexShader =
-      'uniform float uOutlineThickness;\n' +
-      'uniform vec2 uOutlineResolution;\n' +
-      'uniform float uOutlinePartWidth;\n' +
-      (vertexGreen ? 'attribute vec3 color;\n' : '') +
-      (skinned ? '#define OUTLINE_SKINNED\n' : '') +
-      shader.vertexShader;
-    shader.vertexShader = shader.vertexShader.replace(
-      '#include <project_vertex>',
-      /* glsl */ `
-        vec4 mvPosition = vec4( transformed, 1.0 );
-        #ifdef USE_BATCHING
-          mvPosition = batchingMatrix * mvPosition;
-        #endif
-        #ifdef USE_INSTANCING
-          mvPosition = instanceMatrix * mvPosition;
-        #endif
-        mvPosition = modelViewMatrix * mvPosition;
-        gl_Position = projectionMatrix * mvPosition;
-
-        #ifdef OUTLINE_SKINNED
-          // 'transformedNormal' ya incluye skinning/morphing y está en espacio de vista.
-          vec3 outlineNormal = transformedNormal;
-          #ifdef FLIP_SIDED
-            outlineNormal = -outlineNormal;
-          #endif
-        #else
-          vec3 outlineNormal = normalize( normalMatrix * normal );
-        #endif
-
-        vec2 outlineDir = ( projectionMatrix * vec4( normalize( outlineNormal ), 0.0 ) ).xy;
-        float outlineLen = length( outlineDir );
-        if ( outlineLen > 1e-5 && uOutlineThickness > 0.0 ) {
-          vec2 outlineAspect = vec2( uOutlineResolution.y / max( uOutlineResolution.x, 1.0 ), 1.0 );
-          gl_Position.xy += ( outlineDir / outlineLen ) * outlineAspect
-            * uOutlineThickness * uOutlinePartWidth
-            ${vertexGreen ? '* mix( 0.35, 1.0, clamp( color.g, 0.0, 1.0 ) )' : ''}
-            * ( 2.0 / max( uOutlineResolution.y, 1.0 ) ) * gl_Position.w;
-        }
-      `,
-    );
-  };
-
-  mat.customProgramCacheKey = () => WARFARIN_OUTLINE_KEY + (skinned ? ':skin' : '') + (vertexGreen ? ':vertex-green' : '');
-  return mat;
 }
 
 // UnrealBloomPass crea sus render targets en HalfFloat (RGBA16F). En Windows
@@ -522,9 +458,10 @@ export class Viewer {
     this.gridOn = true;
     this.rimOn = true;
     this.autoRotate = false;
-    this.expressions = new Map();
+    this.expressionEngine = new ExpressionEngine();
+    this.expressions = this.expressionEngine.expressions;
     this.expression = null;
-    this.expressionWeights = new Map();
+    this.expressionWeights = this.expressionEngine.weights;
     this.defaultCamera = null;
     this.character = null;
     this.importedUrls = [];
@@ -773,7 +710,7 @@ export class Viewer {
 
   async load(character, isCurrent = () => true) {
     this.character = character;
-    const gltf = await new Promise((resolve, reject) => {
+    const modelPromise = new Promise((resolve, reject) => {
       new GLTFLoader().load(
         character.file,
         resolve,
@@ -787,8 +724,16 @@ export class Viewer {
         (err) => reject(err),
       );
     });
+    // Sidecar opcional, solo para el personaje instalado. Si falla, conservar
+    // el outline anterior; nunca sustituir ni reescribir el GLB original.
+    const outlineDataUrl = character.outlineData || character.outlineMask;
+    const maskPromise = outlineDataUrl
+      ? fetch(outlineDataUrl, { signal: AbortSignal.timeout(10000) })
+        .then((res) => res.ok ? res.arrayBuffer() : null).catch(() => null)
+      : Promise.resolve(null);
+    const [gltf, faceMask] = await Promise.all([modelPromise, maskPromise]);
     if (!isCurrent()) return;
-    this.applyGltf(gltf, character);
+    this.applyGltf(gltf, character, faceMask);
     this.releaseImportUrls();
   }
 
@@ -858,7 +803,7 @@ export class Viewer {
     this.importedUrls = urls;
   }
 
-  applyGltf(gltf, character = {}) {
+  applyGltf(gltf, character = {}, faceMask = null) {
     this.disposeModel();
 
     const model = gltf.scene || gltf.scenes?.[0];
@@ -928,6 +873,21 @@ export class Viewer {
         materials: materials.map((mat) => mat?.name).filter(Boolean),
       });
     });
+
+    if (faceMask && character.id === 'zhezhi') {
+      let attached = false;
+      model.traverse((obj) => {
+        if (!obj.isMesh || attached) return;
+        const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+        if (!materials.some((mat) => mat?.name === 'MI_R2T1ZhezhiMd10011Face')) return;
+        const data = parseFaceOutlineData(faceMask, obj.geometry?.attributes?.position);
+        if (!data) return;
+        obj.geometry.setAttribute('outlineMaskGreen', new THREE.BufferAttribute(data.green, 1));
+        if (data.normal) obj.geometry.setAttribute('outlineNormalSite', new THREE.BufferAttribute(data.normal, 3));
+        attached = true;
+      });
+      if (!attached) console.warn('[wuwa] máscara facial incompatible: se conserva el outline anterior.');
+    }
 
     this.model = model;
 
@@ -1048,28 +1008,7 @@ export class Viewer {
   // - fuera las de escala (constantes en estos clips);
   // - marca el clip si ya trae horneada la física secundaria (pelo/falda/cintas).
   retargetClip(clip) {
-    const tracks = [];
-    for (const track of clip.tracks) {
-      const dot = track.name.lastIndexOf('.');
-      if (dot < 0) continue;
-      const path = track.name.slice(dot + 1);
-      const boneName = track.name.slice(0, dot);
-
-      if (path === 'scale') continue;
-
-      if (path === 'position') {
-        const bone = this.model?.getObjectByName(boneName);
-        if (!bone || track.values.length < 3) continue;
-        let offset = 0;
-        for (let i = 0; i < 3; i++) {
-          offset = Math.max(offset, Math.abs(track.values[i] - bone.position.getComponent(i)));
-        }
-        // 5 mm: por debajo es el propio reposo (redondeo del export).
-        if (offset > 0.005) continue;
-      }
-
-      tracks.push(track);
-    }
+    const tracks = retargetTracks(clip, this.model);
     if (!tracks.length) return null;
     const prepared = new THREE.AnimationClip(clip.name, clip.duration, tracks);
     prepared.bakedSecondary = this.clipHasBakedSecondary(prepared);
@@ -1088,11 +1027,12 @@ export class Viewer {
     const color = this.outlineColor || '#0b0e14';
     const visible = this.hullOutlineVisible();
     const faceOn = this.referenceStyle === 'lines' && this.referenceFaceOutline;
-    const gameStyle = ['wuwa', 'flat-wuwa'].includes(this.shaderMode) && this.referenceStyle === 'normal';
+    const gameStyle = ['wuwa', 'flat-wuwa', 'encore'].includes(this.shaderMode) && this.referenceStyle === 'normal';
+    const profileForMaterial = this.shaderMode === 'encore' ? encoreOutlineProfile : outlineProfileForMaterial;
     let zhezhiModel = false;
     if (gameStyle) root.traverse((obj) => {
       const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
-      if (materials.some((mat) => outlineProfileForMaterial(mat?.name))) zhezhiModel = true;
+      if (materials.some((mat) => profileForMaterial(mat?.name))) zhezhiModel = true;
     });
 
     root.traverse((obj) => {
@@ -1109,25 +1049,33 @@ export class Viewer {
       const outlineDetail = (mat) => isEyeContourMaterial(mat)
         || (faceOn && isFaceContourMaterial(mat));
       const excluded = (mat) => isGlassMaterial(mat)
-        || (zhezhiModel && !outlineProfileForMaterial(mat?.name))
+        || (zhezhiModel && !profileForMaterial(mat?.name))
         || (isFacialOutlineMaterial(mat) && !outlineDetail(mat)
           && !(this.referenceStyle !== 'lines' && isFaceContourMaterial(mat)));
       if (sourceMaterials.every(excluded)) return;
 
       const outlineMaterials = sourceMaterials.map((mat) => {
         if (excluded(mat)) return null;
-        const profile = gameStyle ? outlineProfileForMaterial(mat?.name) : null;
+        const profile = gameStyle ? profileForMaterial(mat?.name) : null;
+        const siteOutline = this.shaderMode === 'encore' && !!profile?.minScreenHeight
+          && !!geometry.attributes.outlineMaskGreen && !!geometry.attributes.outlineNormalSite;
+        const faceMaskGreen = siteOutline || (this.shaderMode === 'encore' && !!profile?.minScreenHeight
+          && !!geometry.attributes.outlineMaskGreen);
         // No hay color explícito en todos los MI_*_OL: derivar uno tenue del
         // material base, sin afirmar que reproduce el shader original.
         const derived = mat?.color?.clone().multiplyScalar(0.20) || new THREE.Color(color);
-        return createOutlineMaterial(
+        const outlineMat = createOutlineMaterial(
           profile?.color || (profile ? derived : color),
           this.outlineThicknessUniform,
           this.outlineResolution,
           !!obj.isSkinnedMesh,
           profile,
-          !!profile && !!geometry.attributes.color,
+          !!profile && !faceMaskGreen && !!geometry.attributes.color,
+          faceMaskGreen,
+          siteOutline,
         );
+        if (profile?.minScreenHeight && !faceMaskGreen) outlineMat.userData.faceOutlineLod = profile.minScreenHeight;
+        return outlineMat;
       });
       const hiddenMat = new THREE.MeshBasicMaterial({ visible: false });
 
@@ -1213,6 +1161,7 @@ export class Viewer {
           mat.needsUpdate = true;
         }
       }
+      this.updateFaceOutlineLod(entry);
       const wantVisible = visible && (entry.source?.visible ?? true);
       if (entry.hull.visible !== wantVisible) entry.hull.visible = wantVisible;
     }
@@ -1221,8 +1170,10 @@ export class Viewer {
   syncOutlineHulls() {
     if (!this.outlineHulls || this.outlineHulls.length === 0) return;
     const visible = this.hullOutlineVisible();
-    for (const { hull, source } of this.outlineHulls) {
+    for (const entry of this.outlineHulls) {
+      const { hull, source } = entry;
       if (!source.parent) continue;
+      this.updateFaceOutlineLod(entry);
       hull.matrix.copy(source.matrix);
       hull.matrixWorldNeedsUpdate = true;
       const wantVisible = visible && source.visible;
@@ -1384,25 +1335,7 @@ export class Viewer {
   // que existan pistas de esos huesos: el export las escribe siempre (constantes).
   // Hay que medir cuánto giran de verdad respecto a la primera clave.
   clipHasBakedSecondary(clip) {
-    const THRESHOLD = (1.5 * Math.PI) / 180;
-    return (clip?.tracks || []).some((track) => {
-      const dot = track.name.lastIndexOf('.');
-      if (dot < 0) return false;
-      const path = track.name.slice(dot + 1);
-      const boneName = track.name.slice(0, dot);
-      if (path !== 'quaternion' || !/Bone_(Hair|Piao|Skirt)/i.test(boneName)) return false;
-      const values = track.values;
-      if (!values || values.length < 8) return false;
-      const [x0, y0, z0, w0] = values;
-      for (let i = 4; i + 3 < values.length; i += 4) {
-        const cosine = Math.abs(
-          x0 * values[i] + y0 * values[i + 1] + z0 * values[i + 2] + w0 * values[i + 3],
-        );
-        const angle = 2 * Math.acos(Math.min(1, cosine));
-        if (angle > THRESHOLD) return true;
-      }
-      return false;
-    });
+    return hasBakedSecondary(clip);
   }
 
   setupAnimations(clips, character) {
@@ -1784,6 +1717,23 @@ export class Viewer {
     }
   }
 
+  updateFaceOutlineLod(entry) {
+    const face = entry.materials.find((mat) => mat?.userData.faceOutlineLod);
+    if (!face || !entry.source) return;
+    // Coordenadas y alto del primitivo Face de Zhezhi (1.324–1.483 m).
+    // Solo activar el recorte local de la boca cuando la cara ocupa pocos
+    // píxeles; el resto del mismo material y otras secciones siguen visibles.
+    entry.source.updateWorldMatrix(true, false);
+    this.camera.updateMatrixWorld();
+    const center = new THREE.Vector3(0, 1.403, 0).applyMatrix4(entry.source.matrixWorld);
+    center.applyMatrix4(this.camera.matrixWorldInverse);
+    const depth = this.camera.isPerspectiveCamera ? Math.max(-center.z, 0.001) : 1;
+    const height = 0.1585 * entry.source.matrixWorld.getMaxScaleOnAxis()
+      * Math.abs(this.camera.projectionMatrix.elements[5]) * this.outlineResolution.y / depth;
+    const wasVisible = face.userData.mouthFarUniform.value === 0;
+    face.userData.mouthFarUniform.value = faceHullVisibleAtSize(height, wasVisible, face.userData.faceOutlineLod) ? 0 : 1;
+  }
+
   getMeshes() {
     return this.meshList.map((entry) => ({
       key: entry.key,
@@ -1900,57 +1850,28 @@ export class Viewer {
   /* ---------- Expresiones ---------- */
 
   setupExpressions(model) {
-    this.expressions.clear();
-    this.expressionWeights.clear();
-    model.traverse((obj) => {
-      if (!obj.isMesh || !obj.morphTargetDictionary || !obj.morphTargetInfluences) return;
-      for (const [name, index] of Object.entries(obj.morphTargetDictionary)) {
-        if (!this.expressions.has(name)) {
-          this.expressions.set(name, []);
-        }
-        this.expressions.get(name).push({ mesh: obj, index });
-      }
-    });
-    // Algunos GLB llegan con morphs faciales activados desde el archivo o
-    // desde el clip inicial. Forzar el estado neutro al cargar cada modelo.
-    this.setExpression(null);
+    this.expressionEngine.setup(model);
+    this.expressionEngine.animated = this.shaderMode === 'encore';
+    this.expression = this.expressionEngine.selected;
   }
 
   setExpression(name) {
-    const entries = name ? this.expressions.get(name) : null;
-    this.expressionWeights.clear();
-    for (const [expressionName, list] of this.expressions) {
-      // Guardar también el valor cero: el mixer puede volver a animar los
-      // morphs en cada frame y "Ninguna" debe seguir siendo neutra.
-      this.expressionWeights.set(expressionName, 0);
-      for (const { mesh, index } of list) mesh.morphTargetInfluences[index] = 0;
-    }
-    if (entries) {
-      this.expressionWeights.set(name, 1);
-      for (const { mesh, index } of entries) mesh.morphTargetInfluences[index] = 1;
-    }
-    this.expression = entries ? name : null;
+    this.expressionEngine.set(name);
+    this.expression = this.expressionEngine.selected;
   }
 
   getExpressionWeight(name) {
-    return this.expressionWeights.get(name) || 0;
+    return this.expressionEngine.weight(name);
   }
 
   setExpressionWeight(name, weight) {
-    const entries = this.expressions.get(name);
-    if (!entries) return;
-    const value = THREE.MathUtils.clamp(Number(weight) || 0, 0, 1);
-    this.expressionWeights.set(name, value);
-    for (const { mesh, index } of entries) mesh.morphTargetInfluences[index] = value;
-    this.expression = null; // combinación manual de varias expresiones
+    if (!this.expressions.has(name)) return;
+    this.expressionEngine.setWeight(name, weight);
+    this.expression = this.expressionEngine.selected;
   }
 
   applyExpressionWeights() {
-    for (const [name, value] of this.expressionWeights) {
-      for (const { mesh, index } of this.expressions.get(name) || []) {
-        mesh.morphTargetInfluences[index] = value;
-      }
-    }
+    this.expressionEngine.apply();
   }
 
   /* ---------- Backgrounds ---------- */
@@ -3677,11 +3598,20 @@ export class Viewer {
   }
 
   setShaderMode(mode) {
-    const next = ['warfarin', 'wuwa', 'flat-wuwa'].includes(mode) ? mode : 'post';
+    const next = ['warfarin', 'wuwa', 'flat-wuwa', 'encore'].includes(mode) ? mode : 'post';
     if (next === this.shaderMode) return;
     const warfarin = next !== 'post';
     this.clearOutlineHulls();
     if (this.shaderMode === 'flat-wuwa') this.restoreFlatWuwaMaterials();
+    if (this.shaderMode === 'encore' && this.encorePreviousLighting) {
+      const light = this.encorePreviousLighting;
+      this.scene.environmentIntensity = light.environment;
+      this.hemi.intensity = light.hemisphere;
+      this.key.intensity = light.key;
+      this.fill.intensity = light.fill;
+      this.rim.intensity = light.rim;
+      this.encorePreviousLighting = null;
+    }
 
     if (warfarin) {
       // Recordar qué pases tenía activos el usuario en post-proceso.
@@ -3704,6 +3634,28 @@ export class Viewer {
     }
 
     this.shaderMode = next;
+    if (next === 'encore') {
+      // No dejar una expresión manual pegada cuando el nuevo modo pasa a
+      // respetar las pistas faciales del clip (si las hay).
+      this.expressionEngine.set(null);
+      this.expression = null;
+    }
+    this.expressionEngine.animated = next === 'encore';
+    if (next !== 'encore') this.applyExpressionWeights();
+    if (next === 'encore') {
+      this.encorePreviousLighting = {
+        environment: this.scene.environmentIntensity,
+        hemisphere: this.hemi.intensity,
+        key: this.key.intensity,
+        fill: this.fill.intensity,
+        rim: this.rim.intensity,
+      };
+      this.scene.environmentIntensity = ENCORE_LIGHTING.environment;
+      this.hemi.intensity = ENCORE_LIGHTING.hemisphere;
+      this.key.intensity = ENCORE_LIGHTING.key;
+      this.fill.intensity = ENCORE_LIGHTING.fill;
+      this.rim.intensity = ENCORE_LIGHTING.rim;
+    }
 
     // Sin recargar el modelo (65 MB): solo se añade o se quita el contorno.
     if (warfarin) {
